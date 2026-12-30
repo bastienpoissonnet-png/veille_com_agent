@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,79 @@ class TestVeilleDB(unittest.TestCase):
         self.assertEqual(len(sources), 15)
         enabled = self.db.list_sources(only_enabled=True)
         self.assertEqual(len(enabled), 15)
+        urls = {s["url"] for s in sources}
+        for expected in (
+            "https://www.blogdumoderateur.com/social/feed/",
+            "https://www.danstapub.com/feed/",
+            "https://buffer.com/resources/rss/",
+            "https://sproutsocial.com/insights/feed/",
+            "https://lareclame.fr/feed",
+        ):
+            self.assertIn(expected, urls)
+        self.assertTrue(any("Instagram+Reels" in u for u in urls))
+        for removed in (
+            "https://www.blogdumoderateur.com/web/reseaux-sociaux/feed/",
+            "https://later.com/blog/rss/",
+            "https://blog.swello.com/feed/",
+            "https://www.reddit.com/r/SocialMediaMarketing/hot/.rss?limit=15",
+            "https://www.reddit.com/r/marketing/hot/.rss?limit=15",
+            "https://lareclame.fr/rss",
+        ):
+            self.assertNotIn(removed, urls)
+
+    def test_v2_source_migration_preserves_history(self) -> None:
+        # Enregistre un item d'historique
+        _, item_ids = self.db.save_digest(
+            "12345",
+            "auto",
+            "Digest historique",
+            [
+                {
+                    "title": "Article historique à conserver",
+                    "url": "https://example.com/historique",
+                    "source_name": "Maddyness",
+                    "category": "newsjacking",
+                }
+            ],
+        )
+        self.assertEqual(len(item_ids), 1)
+
+        # Simule une ancienne base avant migration v2
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("DELETE FROM settings WHERE key = 'sources_migration_v2_done'")
+        conn.execute("DELETE FROM sources WHERE url = 'https://lareclame.fr/feed'")
+        conn.execute(
+            "INSERT INTO sources (name, url, category, source_type, enabled, created_at) VALUES (?, ?, ?, ?, 1, '2026-01-01')",
+            ("La Réclame OLD", "https://lareclame.fr/rss", "plateformes", "rss"),
+        )
+        for idx, bad_url in enumerate(
+            (
+                "https://www.blogdumoderateur.com/web/reseaux-sociaux/feed/",
+                "https://later.com/blog/rss/",
+                "https://blog.swello.com/feed/",
+                "https://www.reddit.com/r/SocialMediaMarketing/hot/.rss?limit=15",
+                "https://www.reddit.com/r/marketing/hot/.rss?limit=15",
+            )
+        ):
+            conn.execute(
+                "INSERT INTO sources (name, url, category, source_type, enabled, created_at) VALUES (?, ?, ?, ?, 1, '2026-01-01')",
+                (f"Old {idx}", bad_url, "plateformes", "rss"),
+            )
+        conn.commit()
+        conn.close()
+
+        # Rouvre VeilleDB pour déclencher la migration v2
+        migrated = VeilleDB(db_path=str(self.db_path))
+        urls = {s["url"] for s in migrated.list_sources()}
+        self.assertIn("https://lareclame.fr/feed", urls)
+        self.assertNotIn("https://lareclame.fr/rss", urls)
+        self.assertNotIn("https://later.com/blog/rss/", urls)
+        self.assertNotIn("https://blog.swello.com/feed/", urls)
+        self.assertNotIn("https://www.blogdumoderateur.com/web/reseaux-sociaux/feed/", urls)
+        self.assertIn("https://www.blogdumoderateur.com/social/feed/", urls)
+        self.assertIn("https://www.danstapub.com/feed/", urls)
+        self.assertEqual(migrated.get_setting("sources_migration_v2_done"), "true")
+        self.assertIsNotNone(migrated.get_item(item_ids[0]))
 
     def test_canonicalize_url_strips_tracking_and_fragment(self) -> None:
         u1 = "https://www.Example.com/Article/?utm_source=linkedin&utm_medium=social&id=42#top"
@@ -247,6 +321,67 @@ class TestAnalyzer(unittest.TestCase):
                 published_at="2026-12-28T09:00:00+00:00",
             ),
         ]
+
+    def test_default_model_and_search_disabled(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("ENABLE_GEMINI_SEARCH", None)
+            analyzer = VeilleAnalyzer(api_key="")
+            self.assertEqual(analyzer.model_name, "gemini-3.5-flash-lite")
+            self.assertFalse(analyzer.enable_search)
+
+    def test_retry_on_503_succeeds(self) -> None:
+        sleeps: list[float] = []
+        analyzer = VeilleAnalyzer(api_key="", enable_search=False, sleep_fn=sleeps.append)
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [
+            RuntimeError("503 UNAVAILABLE. This model is currently experiencing high demand."),
+            RuntimeError("503 UNAVAILABLE. Spikes in demand."),
+            SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Post LinkedIn OK",
+                        "hook": "Un fait concret.",
+                        "body": "Analyse sobre.",
+                        "cta": "Votre retour ?",
+                        "tips": "Carrousel PDF.",
+                    }
+                )
+            ),
+        ]
+        analyzer.client = fake_client
+
+        draft = analyzer.draft_content({"title": "T", "summary": "S"}, "linkedin")
+        self.assertFalse(draft.used_fallback)
+        self.assertEqual(fake_client.models.generate_content.call_count, 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_draft_fallback_embed_is_clean(self) -> None:
+        analyzer = VeilleAnalyzer(api_key="", enable_search=False, sleep_fn=lambda _: None)
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = RuntimeError("503 UNAVAILABLE")
+        analyzer.client = fake_client
+
+        draft = analyzer.draft_content(
+            {
+                "title": "Sujet",
+                "summary": "Résumé",
+                "url": "https://news.google.com/rss/articles/CBMingFBVV95cUxN",
+            },
+            "linkedin",
+        )
+        self.assertTrue(draft.used_fallback)
+        self.assertEqual(fake_client.models.generate_content.call_count, 3)
+        self.assertNotIn("news.google.com", draft.body)
+        self.assertEqual(draft.hook, "")
+        self.assertEqual(draft.cta, "")
+
+        import bot as bot_mod
+
+        emb = bot_mod.build_draft_embed(draft)
+        self.assertEqual(emb.title, "⚠️ Brouillon temporairement indisponible")
+        self.assertEqual(len(emb.fields), 0)
+        self.assertIn("30 secondes", emb.description)
 
     def test_fallback_when_no_api_key(self) -> None:
         analyzer = VeilleAnalyzer(api_key="", enable_search=False)

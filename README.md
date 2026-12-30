@@ -7,10 +7,10 @@ Agent Discord de veille **Communication & Réseaux Sociaux** calibré pour un **
 ## Ce que fait le bot (budget API 0 €)
 
 - **Collecte automatique multi-sources (zéro scraping fragile) :**
-  - Médias & blogs réseaux sociaux (BDM, Siècle Digital, La Réclame, L'ADN, Social Media Today, Social Media Examiner, Later, Swello).
+  - Médias & blogs réseaux sociaux (Blog du Modérateur Social, Siècle Digital, La Réclame, L'ADN, Social Media Today, Social Media Examiner).
   - Veille RH, cadres & newsjacking France (Parlons RH, Maddyness, Google News ciblé recrutement/cadres & réseaux B2B).
-  - Signaux temps réel & culture web (Google Trends France RSS + Reddit `r/SocialMediaMarketing` et `r/marketing`).
-  - Complément optionnel **Google Search Grounding** (désactivable via `ENABLE_GEMINI_SEARCH=false`).
+  - Formats créatifs & signaux culture web (Dans Ta Pub, Buffer Resources, Sprout Social Insights, Google News Formats Reels/TikTok/Vidéo Courte FR, Google Trends France RSS).
+  - Complément optionnel **Google Search Grounding** (désactivé par défaut pour éviter les erreurs `429` sur le niveau sans frais ; activable via `ENABLE_GEMINI_SEARCH=true`).
 - **3 axes éditoriaux calibrés pour Fanny :**
   1. `plateforme` — évolutions d'algos, nouvelles features (LinkedIn P1 > Instagram P2 > TikTok P3 > Facebook léger).
   2. `newsjacking` — sujets chauds emploi cadres, salaires, management, RH France.
@@ -80,7 +80,8 @@ Renseigne :
 - `GEMINI_API_KEY` (réutilisable depuis `/home/bastien/repas_agent/.env`)
 
 Optionnel :
-- `ENABLE_GEMINI_SEARCH=false` si tu atteins le quota gratuit sur Google Search Grounding.
+- `GEMINI_MODEL=gemini-3.5-flash-lite` (modèle par défaut, gros quota gratuit RPD).
+- `ENABLE_GEMINI_SEARCH=false` (défaut ; à passer à `true` uniquement si ton quota Search Grounding est actif).
 - `DIGEST_DAYS=0,3`, `DIGEST_HOUR=8`, `DIGEST_MINUTE=30` (`0`=lundi, `3`=jeudi).
 
 ---

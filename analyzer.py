@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -47,8 +48,10 @@ Stratégie réseaux actuelle :
 - TikTok = PRIORITÉ 3 (en évaluation : jeunes cadres, décryptages carrière/salaire/entretiens, face-cam court et utile).
 - Facebook = SURVEILLANCE LÉGÈRE uniquement (grosses évolutions Meta ; ne pousse pas de trends Facebook artificielles pour des cadres).
 
-Règle anti-cringe stricte :
+Règle anti-cringe & exigence éditoriale :
 - Écarte les trends adolescentes, danses, blagues potaches, dramas d'influenceurs, potins people ou actus sportives sans angle RH/management solide.
+- INTERDICTION formelle des recettes « growth hacking » / engagement bait : jamais de « commentez X pour recevoir le PDF/l'étude en DM », jamais de « 5 secrets que personne ne vous dit », jamais de « Je suis ravi de vous annoncer ». Privilégie les carrousels PDF natifs autonomes, les posts d'analyse de fond, le lien en premier commentaire, ou les face-cams experts concis.
+- INTERDICTION de retenir un article creux : si le titre + l'extrait ne contiennent aucun fait concret, chiffre, étude, changement de fonctionnalité nommé ou signal RH/marché précis, écarte-le. Rejette notamment les articles vagues type « Instagram change son algorithme » sans détail factuel ou les généralités bateau sur « Adopter l'IA en entreprise ».
 - Privilégie ce qui est actionnable, crédible, pro et vérifiable.
 - Tu ne dois JAMAIS inventer une URL ni une statistique."""
 
@@ -266,6 +269,22 @@ def _clean_platforms(platforms: List[str]) -> List[str]:
     return cleaned or ["LinkedIn"]
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    tokens = (
+        "503",
+        "unavailable",
+        "overloaded",
+        "high demand",
+        "temporarily",
+        "deadline exceeded",
+        "timed out",
+        "429",
+        "resource_exhausted",
+    )
+    return any(tok in msg for tok in tokens)
+
+
 class VeilleAnalyzer:
     """Orchestre Google Search Grounding (optionnel) + synthèses structurées Gemini."""
 
@@ -274,15 +293,17 @@ class VeilleAnalyzer:
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
         enable_search: Optional[bool] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         raw_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.api_key = raw_key.strip()
-        self.model_name = (model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
+        self.model_name = (model_name or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         self.enable_search = (
             enable_search
             if enable_search is not None
-            else _parse_bool_env("ENABLE_GEMINI_SEARCH", default=True)
+            else _parse_bool_env("ENABLE_GEMINI_SEARCH", default=False)
         )
+        self._sleep = sleep_fn
         self.client: Any = None
         if GENAI_AVAILABLE and self.api_key and self.api_key != "your_gemini_api_key_here":
             try:
@@ -301,15 +322,35 @@ class VeilleAnalyzer:
             response_schema=schema,
             temperature=temperature,
         )
-        response = self.client.models.generate_content(
-            model=self.model_name,
-            contents=prompt,
-            config=config,
-        )
-        text = (getattr(response, "text", None) or "").strip()
-        if not text:
-            raise ValueError("Réponse vide de Gemini.")
-        return json.loads(text)
+        delays = (1.5, 3.5)
+        max_attempts = len(delays) + 1
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                text = (getattr(response, "text", None) or "").strip()
+                if not text:
+                    raise ValueError("Réponse vide de Gemini.")
+                return json.loads(text)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < len(delays) and _is_transient_gemini_error(exc):
+                    wait_s = delays[attempt]
+                    logger.warning(
+                        "Erreur temporaire Gemini (tentative %d/%d, retry dans %.1fs) : %s",
+                        attempt + 1,
+                        max_attempts,
+                        wait_s,
+                        exc,
+                    )
+                    self._sleep(wait_s)
+                    continue
+                raise
+        raise last_exc if last_exc is not None else RuntimeError("Échec Gemini inconnu.")
 
     def _fetch_grounded_search_signals(self, topic: str = "", max_signals: int = 6) -> List[RawArticle]:
         """Appel texte séparé avec Google Search Grounding (sans schéma JSON)."""
@@ -506,8 +547,10 @@ class VeilleAnalyzer:
             "Privilégie les articles liés à ce thème (reste honnête s'il y en a peu)."
             if topic.strip()
             else (
-                "Vise un équilibre entre les 3 axes : 'plateforme' (algos/features/stratégie), "
-                "'newsjacking' (actu RH/cadres/éco France), et 'format' (format/hook/trend transposable)."
+                "Équilibre impérativement les 3 axes : 'plateforme' (algos/features/stratégie), "
+                "'newsjacking' (actu RH/cadres/éco France), et 'format' (format/hook/trend transposable). "
+                "Varie à la fois les plateformes (inclure des sujets Instagram et/ou TikTok dès que pertinent) "
+                "et les cibles ('Dirigeants / DRH' ET 'Candidats cadres', pas uniquement les dirigeants)."
             )
         )
 
@@ -614,16 +657,16 @@ CANDIDATS DISPONIBLES :
             return DraftResult(
                 format_choice=fmt,
                 title=title,
-                hook=f"On en parle beaucoup cette semaine : {title}",
-                body=f"{summary}\n\nPiste éditoriale : {angle}\nSource : {url}",
-                cta="Et vous, quel est votre retour terrain ?",
-                tips="Mode secours (GEMINI_API_KEY manquante ou indisponible).",
+                hook="",
+                body="Google Gemini est momentanément indisponible ou surchargé. Réessaie en cliquant sur le bouton dans 30 secondes.",
+                cta="",
+                tips="",
                 used_fallback=True,
-                fallback_reason="Gemini indisponible.",
+                fallback_reason="GEMINI_API_KEY absente ou client Gemini non initialisé.",
             )
 
         format_instruction = (
-            "Rédige un post LinkedIn prêt à publier (120 à 220 mots, paragraphes courts, ton pro mais humain, pas de hashtags excessifs, 0 emoji racoleur, 0 cliché LinkedIn type 'Je suis ravi de vous annoncer')."
+            "Rédige un post LinkedIn prêt à publier (120 à 220 mots, paragraphes courts, ton pro mais humain, pas de hashtags excessifs, 0 emoji racoleur, 0 cliché LinkedIn type 'Je suis ravi de vous annoncer', 0 engagement bait type 'commentez X pour recevoir en DM')."
             if fmt == "linkedin"
             else "Rédige un script vidéo courte (Instagram Reel / TikTok, 30 à 45 secondes) structuré en : [0-3s] Hook visuel/oral, [3-30s] 3 points rapides face-cam avec texte à l'écran suggéré, [30-40s] Chute sobre. Ton expert, naturel, adapté à des cadres."
         )
@@ -659,10 +702,10 @@ N'invente aucune statistique qui ne figure pas dans le résumé.
             return DraftResult(
                 format_choice=fmt,
                 title=title,
-                hook=f"À propos de : {title}",
-                body=f"{summary}\n\nAngle : {angle}\nSource : {url}",
-                cta="Qu'en pensez-vous ?",
-                tips="Brouillon de secours suite à une erreur Gemini.",
+                hook="",
+                body="Google Gemini est momentanément indisponible ou surchargé. Réessaie en cliquant sur le bouton dans 30 secondes.",
+                cta="",
+                tips="",
                 used_fallback=True,
                 fallback_reason=str(exc)[:180],
             )

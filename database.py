@@ -69,8 +69,8 @@ STOPWORDS_FR_EN = {
 DEFAULT_SOURCES: List[Tuple[str, str, str, str]] = [
     # --- Plateformes & Com ---
     (
-        "Blog du Modérateur (Réseaux Sociaux)",
-        "https://www.blogdumoderateur.com/web/reseaux-sociaux/feed/",
+        "Blog du Modérateur (Social)",
+        "https://www.blogdumoderateur.com/social/feed/",
         "plateformes",
         "rss",
     ),
@@ -82,7 +82,7 @@ DEFAULT_SOURCES: List[Tuple[str, str, str, str]] = [
     ),
     (
         "La Réclame",
-        "https://lareclame.fr/rss",
+        "https://lareclame.fr/feed",
         "plateformes",
         "rss",
     ),
@@ -101,18 +101,6 @@ DEFAULT_SOURCES: List[Tuple[str, str, str, str]] = [
     (
         "Social Media Examiner",
         "https://www.socialmediaexaminer.com/feed/",
-        "plateformes",
-        "rss",
-    ),
-    (
-        "Later Blog",
-        "https://later.com/blog/rss/",
-        "plateformes",
-        "rss",
-    ),
-    (
-        "Swello Blog",
-        "https://blog.swello.com/feed/",
         "plateformes",
         "rss",
     ),
@@ -150,18 +138,38 @@ DEFAULT_SOURCES: List[Tuple[str, str, str, str]] = [
     ),
     # --- Formats & signaux web ---
     (
-        "Reddit r/SocialMediaMarketing",
-        "https://www.reddit.com/r/SocialMediaMarketing/hot/.rss?limit=15",
+        "Dans Ta Pub",
+        "https://www.danstapub.com/feed/",
         "formats_web",
-        "reddit_rss",
+        "rss",
     ),
     (
-        "Reddit r/marketing",
-        "https://www.reddit.com/r/marketing/hot/.rss?limit=15",
+        "Buffer Resources",
+        "https://buffer.com/resources/rss/",
         "formats_web",
-        "reddit_rss",
+        "rss",
+    ),
+    (
+        "Sprout Social Insights",
+        "https://sproutsocial.com/insights/feed/",
+        "formats_web",
+        "rss",
+    ),
+    (
+        "Google News — Formats Reels, TikTok & Vidéo Courte FR",
+        "https://news.google.com/rss/search?q=(%22Instagram+Reels%22+OR+TikTok+OR+%22vid%C3%A9o+courte%22)+(marque+OR+tendance+OR+format+OR+cr%C3%A9ateur)&hl=fr&gl=FR&ceid=FR:fr",
+        "formats_web",
+        "rss",
     ),
 ]
+
+LEGACY_BROKEN_SOURCE_URLS: Tuple[str, ...] = (
+    "https://www.blogdumoderateur.com/web/reseaux-sociaux/feed/",
+    "https://later.com/blog/rss/",
+    "https://blog.swello.com/feed/",
+    "https://www.reddit.com/r/SocialMediaMarketing/hot/.rss?limit=15",
+    "https://www.reddit.com/r/marketing/hot/.rss?limit=15",
+)
 
 
 def _utc_now_iso() -> str:
@@ -240,6 +248,7 @@ class VeilleDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_schema()
+        self._migrate_broken_default_sources()
         self._seed_default_sources()
 
     @contextmanager
@@ -322,6 +331,39 @@ class VeilleDB:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                """
+            )
+
+    def _migrate_broken_default_sources(self) -> None:
+        """Supprime une seule fois les 5 anciens flux cassés et corrige La Réclame."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'sources_migration_v2_done'"
+            ).fetchone()
+            if row and row["value"] == "true":
+                return
+
+            placeholders = ",".join("?" for _ in LEGACY_BROKEN_SOURCE_URLS)
+            conn.execute(
+                f"DELETE FROM sources WHERE url IN ({placeholders})",
+                LEGACY_BROKEN_SOURCE_URLS,
+            )
+
+            # Met à jour La Réclame /rss -> /feed sans conflit si /feed existe déjà
+            existing_feed = conn.execute(
+                "SELECT id FROM sources WHERE url = 'https://lareclame.fr/feed'"
+            ).fetchone()
+            if existing_feed:
+                conn.execute("DELETE FROM sources WHERE url = 'https://lareclame.fr/rss'")
+            else:
+                conn.execute(
+                    "UPDATE sources SET url = 'https://lareclame.fr/feed' WHERE url = 'https://lareclame.fr/rss'"
+                )
+
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES ('sources_migration_v2_done', 'true')
+                ON CONFLICT(key) DO UPDATE SET value = 'true'
                 """
             )
 

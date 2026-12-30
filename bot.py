@@ -247,6 +247,20 @@ def build_item_embed(item: DigestItem, index: int, total: int) -> discord.Embed:
 
 
 def build_draft_embed(draft: DraftResult) -> discord.Embed:
+    if draft.used_fallback:
+        embed = discord.Embed(
+            title="⚠️ Brouillon temporairement indisponible",
+            description=_truncate(
+                draft.body
+                or "Google Gemini est momentanément indisponible ou surchargé. Réessaie dans 30 secondes.",
+                4096,
+            ),
+            color=0xF39C12,
+        )
+        if draft.fallback_reason:
+            embed.set_footer(text=f"Détail : {_truncate(draft.fallback_reason, 160)}")
+        return embed
+
     is_li = draft.format_choice == "linkedin"
     icon = "✍️" if is_li else "🎬"
     label = "Brouillon post LinkedIn" if is_li else "Script Reel / TikTok (30–45s)"
@@ -262,10 +276,7 @@ def build_draft_embed(draft: DraftResult) -> discord.Embed:
         embed.add_field(name="CTA / Chute", value=_truncate(draft.cta, 1024), inline=False)
     if draft.tips:
         embed.add_field(name="Conseil", value=_truncate(draft.tips, 1024), inline=False)
-    if draft.used_fallback:
-        embed.set_footer(text=f"Mode secours : {_truncate(draft.fallback_reason, 120)}")
-    else:
-        embed.set_footer(text="Relis et adapte avec le ton du cabinet avant publication.")
+    embed.set_footer(text="Relis et adapte avec le ton du cabinet avant publication.")
     return embed
 
 
