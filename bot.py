@@ -17,7 +17,7 @@ import os
 import re
 import sys
 from datetime import datetime, time as dt_time
-from typing import Dict, List, Literal, Optional, Set
+from typing import Dict, List, Literal, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import discord
@@ -108,6 +108,7 @@ CATEGORY_META: Dict[str, tuple[str, int]] = {
 _db: Optional[VeilleDB] = None
 _collector: Optional[SourceCollector] = None
 _analyzer: Optional[VeilleAnalyzer] = None
+_auto_digest_running: bool = False
 
 
 def get_db() -> VeilleDB:
@@ -213,6 +214,20 @@ def build_digest_header_embed(result: DigestResult, topic: str = "", is_auto: bo
     return embed
 
 
+def build_digest_error_embed(result: DigestResult) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚠️ Veille temporairement indisponible",
+        description=(
+            "Google Gemini est momentanément surchargé ou indisponible — "
+            "aucun article n'a été enregistré ni consommé. Réessaie `/veille` dans 1 à 2 minutes."
+        ),
+        color=0xF39C12,
+    )
+    if result.fallback_reason:
+        embed.set_footer(text=f"Détail : {_truncate(result.fallback_reason, 160)}")
+    return embed
+
+
 def build_item_embed(item: DigestItem, index: int, total: int) -> discord.Embed:
     cat_label, color = CATEGORY_META.get(item.category, ("📌 Veille", 0x95A5A6))
     embed = discord.Embed(
@@ -234,7 +249,7 @@ def build_item_embed(item: DigestItem, index: int, total: int) -> discord.Embed:
     )
     if item.angle_recrutement:
         embed.add_field(
-            name="💡 Idée concrète (cabinet recrutement cadres)",
+            name="💡 Action / Idée concrète (cabinet)",
             value=_truncate(item.angle_recrutement, 1024),
             inline=False,
         )
@@ -499,6 +514,72 @@ class VeilleBot(commands.Bot):
 bot = VeilleBot()
 
 
+async def _run_auto_digest_with_retries(
+    channel_ids: List[int],
+    today_iso: str,
+    retry_delays: Tuple[int, ...] = (900, 900, 900),
+) -> None:
+    global _auto_digest_running
+    if _auto_digest_running:
+        logger.info("Un digest auto est déjà en cours d'exécution.")
+        return
+
+    _auto_digest_running = True
+    try:
+        db = get_db()
+        loop = asyncio.get_running_loop()
+        pending_cids = list(channel_ids)
+        sent_any = False
+
+        for attempt in range(len(retry_delays) + 1):
+            still_pending: List[int] = []
+            for cid in pending_cids:
+                channel = bot.get_channel(cid)
+                if channel is None:
+                    try:
+                        channel = await bot.fetch_channel(cid)
+                    except Exception as exc:
+                        logger.warning("Impossible d'accéder au salon %s : %s", cid, exc)
+                        continue
+                try:
+                    result = await loop.run_in_executor(None, _run_digest_pipeline_sync, str(cid), "", 5)
+                    if result.used_fallback:
+                        logger.warning(
+                            "Digest auto reporté pour %s (tentative %d/%d) : %s",
+                            cid,
+                            attempt + 1,
+                            len(retry_delays) + 1,
+                            result.fallback_reason,
+                        )
+                        still_pending.append(cid)
+                        continue
+                    if not result.items:
+                        logger.info("Digest auto vide (aucun nouvel article pertinent) pour %s.", cid)
+                        continue
+                    await _publish_digest(channel, str(cid), result, is_auto=True)
+                    sent_any = True
+                    logger.info("Digest auto envoyé dans %s (%d items).", cid, len(result.items))
+                except Exception as exc:
+                    logger.exception("Erreur lors du digest auto sur %s : %s", cid, exc)
+
+            pending_cids = still_pending
+            if not pending_cids:
+                break
+            if attempt < len(retry_delays):
+                wait_s = retry_delays[attempt]
+                logger.info(
+                    "Nouvelle tentative de digest auto dans %ds pour %d salon(s).",
+                    wait_s,
+                    len(pending_cids),
+                )
+                await asyncio.sleep(wait_s)
+
+        if sent_any or not pending_cids:
+            db.set_setting("last_auto_digest_date", today_iso)
+    finally:
+        _auto_digest_running = False
+
+
 @tasks.loop(time=dt_time(hour=DIGEST_HOUR, minute=DIGEST_MINUTE, tzinfo=PARIS_TZ))
 async def auto_digest_loop() -> None:
     now = datetime.now(PARIS_TZ)
@@ -518,26 +599,7 @@ async def auto_digest_loop() -> None:
         logger.info("Digest auto déjà envoyé aujourd'hui (%s).", today_iso)
         return
 
-    loop = asyncio.get_running_loop()
-    sent_any = False
-    for cid in sorted(ALLOWED_CHANNEL_IDS):
-        channel = bot.get_channel(cid)
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(cid)
-            except Exception as exc:
-                logger.warning("Impossible d'accéder au salon %s : %s", cid, exc)
-                continue
-        try:
-            result = await loop.run_in_executor(None, _run_digest_pipeline_sync, str(cid), "", 5)
-            await _publish_digest(channel, str(cid), result, is_auto=True)
-            sent_any = True
-            logger.info("Digest auto envoyé dans %s (%d items).", cid, len(result.items))
-        except Exception as exc:
-            logger.exception("Erreur lors du digest auto sur %s : %s", cid, exc)
-
-    if sent_any:
-        db.set_setting("last_auto_digest_date", today_iso)
+    asyncio.create_task(_run_auto_digest_with_retries(sorted(ALLOWED_CHANNEL_IDS), today_iso))
 
 
 @auto_digest_loop.before_loop
@@ -589,6 +651,10 @@ async def slash_veille(interaction: discord.Interaction, theme: str = "") -> Non
     loop = asyncio.get_running_loop()
     cid = str(interaction.channel_id)
     result = await loop.run_in_executor(None, _run_digest_pipeline_sync, cid, theme.strip(), 5)
+
+    if result.used_fallback:
+        await interaction.followup.send(embed=build_digest_error_embed(result))
+        return
 
     if not result.items:
         await interaction.followup.send(

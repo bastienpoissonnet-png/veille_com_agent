@@ -52,8 +52,9 @@ Règle anti-cringe & exigence éditoriale :
 - Écarte les trends adolescentes, danses, blagues potaches, dramas d'influenceurs, potins people ou actus sportives sans angle RH/management solide.
 - INTERDICTION formelle des recettes « growth hacking » / engagement bait : jamais de « commentez X pour recevoir le PDF/l'étude en DM », jamais de « 5 secrets que personne ne vous dit », jamais de « Je suis ravi de vous annoncer ». Privilégie les carrousels PDF natifs autonomes, les posts d'analyse de fond, le lien en premier commentaire, ou les face-cams experts concis.
 - INTERDICTION de retenir un article creux : si le titre + l'extrait ne contiennent aucun fait concret, chiffre, étude, changement de fonctionnalité nommé ou signal RH/marché précis, écarte-le. Rejette notamment les articles vagues type « Instagram change son algorithme » sans détail factuel ou les généralités bateau sur « Adopter l'IA en entreprise ».
+- DISTINCTION INTERNE vs POST PUBLIC : un sujet sur les algorithmes ou règles techniques d'une plateforme (ex. liens en bio Instagram, portée des liens LinkedIn) est une RECOMMANDATION INTERNE pour la stratégie com de Fanny (`target_audience = 'Usage interne (Com cabinet)'`), JAMAIS un sujet de post ou d'infographie destinée aux candidats cadres ou dirigeants (qui se fichent de l'algorithme Instagram). Réserve les idées de posts publics aux axes `newsjacking` et `format`.
 - Privilégie ce qui est actionnable, crédible, pro et vérifiable.
-- Tu ne dois JAMAIS inventer une URL ni une statistique."""
+- Tu ne dois JAMAIS inventer une URL, une statistique, ni attribuer au cabinet l'étude ou le webinaire d'un média tiers."""
 
 PLATFORM_LABELS: Dict[str, str] = {
     "linkedin": "LinkedIn",
@@ -82,10 +83,16 @@ class DigestItemSchema(BaseModel):
         description="Résumé factuel en 2 phrases max (pourquoi c'est important maintenant)."
     )
     angle_recrutement: str = Field(
-        description="1 idée concrète et actionnable de post, carrousel ou vidéo pour le cabinet de recrutement."
+        description=(
+            "Si category='plateforme' (algo/règles techniques) : action concrète INTERNE pour Fanny (comment piloter les comptes du cabinet). "
+            "Si category='newsjacking' ou 'format' : 1 idée concrète de post, carrousel ou vidéo publique pour le cabinet."
+        )
     )
     target_audience: str = Field(
-        description="Cible principale : 'Dirigeants / DRH', 'Candidats cadres', ou 'Les deux'."
+        description=(
+            "'Usage interne (Com cabinet)' pour les sujets algorithmes/règles plateformes ; "
+            "sinon 'Dirigeants / DRH', 'Candidats cadres', ou 'Les deux'."
+        )
     )
     source_url: str = Field(
         default="",
@@ -292,12 +299,18 @@ class VeilleAnalyzer:
         self,
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
+        fallback_model: Optional[str] = None,
         enable_search: Optional[bool] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         raw_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.api_key = raw_key.strip()
         self.model_name = (model_name or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        self.fallback_model = (
+            fallback_model
+            if fallback_model is not None
+            else os.getenv("GEMINI_FALLBACK_MODEL", "")
+        ).strip()
         self.enable_search = (
             enable_search
             if enable_search is not None
@@ -322,7 +335,7 @@ class VeilleAnalyzer:
             response_schema=schema,
             temperature=temperature,
         )
-        delays = (1.5, 3.5)
+        delays = (2.0, 4.0, 8.0)
         max_attempts = len(delays) + 1
         last_exc: Optional[Exception] = None
         for attempt in range(max_attempts):
@@ -341,7 +354,8 @@ class VeilleAnalyzer:
                 if attempt < len(delays) and _is_transient_gemini_error(exc):
                     wait_s = delays[attempt]
                     logger.warning(
-                        "Erreur temporaire Gemini (tentative %d/%d, retry dans %.1fs) : %s",
+                        "Erreur temporaire Gemini sur %s (tentative %d/%d, retry dans %.1fs) : %s",
+                        self.model_name,
                         attempt + 1,
                         max_attempts,
                         wait_s,
@@ -349,7 +363,29 @@ class VeilleAnalyzer:
                     )
                     self._sleep(wait_s)
                     continue
-                raise
+                break
+
+        if (
+            last_exc is not None
+            and _is_transient_gemini_error(last_exc)
+            and self.fallback_model
+            and self.fallback_model != self.model_name
+        ):
+            logger.warning(
+                "Bascule unique vers le modèle de secours Gemini %s après échec sur %s.",
+                self.fallback_model,
+                self.model_name,
+            )
+            response = self.client.models.generate_content(
+                model=self.fallback_model,
+                contents=prompt,
+                config=config,
+            )
+            text = (getattr(response, "text", None) or "").strip()
+            if not text:
+                raise ValueError("Réponse vide du modèle de secours Gemini.")
+            return json.loads(text)
+
         raise last_exc if last_exc is not None else RuntimeError("Échec Gemini inconnu.")
 
     def _fetch_grounded_search_signals(self, topic: str = "", max_signals: int = 6) -> List[RawArticle]:
@@ -526,8 +562,10 @@ class VeilleAnalyzer:
 
         recent_block = ""
         if recent_titles:
-            recent_block = "Sujets DÉJÀ envoyés récemment (ne pas répéter ni reformuler) :\n- " + "\n- ".join(
-                recent_titles[:25]
+            recent_block = (
+                "Sujets et études DÉJÀ envoyés récemment (INTERDICTION de sélectionner le même sujet "
+                "ou la même étude sous-jacente, même s'il provient d'un autre média) :\n- "
+                + "\n- ".join(recent_titles[:25])
             )
 
         prefs_block = ""
@@ -547,10 +585,11 @@ class VeilleAnalyzer:
             "Privilégie les articles liés à ce thème (reste honnête s'il y en a peu)."
             if topic.strip()
             else (
-                "Équilibre impérativement les 3 axes : 'plateforme' (algos/features/stratégie), "
-                "'newsjacking' (actu RH/cadres/éco France), et 'format' (format/hook/trend transposable). "
-                "Varie à la fois les plateformes (inclure des sujets Instagram et/ou TikTok dès que pertinent) "
-                "et les cibles ('Dirigeants / DRH' ET 'Candidats cadres', pas uniquement les dirigeants)."
+                "Équilibre impérativement les 3 axes : 'plateforme' (algos/features/stratégie → action INTERNE pour Fanny), "
+                "'newsjacking' (actu RH/cadres/éco France → idée de post public), et 'format' (format/hook/trend transposable → idée de post/vidéo). "
+                "Dès que des candidats `formats_web` sont présents (Dans Ta Pub, Buffer, Sprout Social, Reels/TikTok), inclus au moins 1 item 'format' s'il est adaptable avec crédibilité au recrutement de cadres. "
+                "Varie à la fois les plateformes (inclure Instagram et/ou TikTok dès que pertinent) "
+                "et les cibles ('Dirigeants / DRH', 'Candidats cadres', et 'Usage interne (Com cabinet)' pour les règles plateformes)."
             )
         )
 
@@ -684,7 +723,9 @@ Transforme cette pépite de veille en brouillon concret :
 
 Consigne de format :
 {format_instruction}
-N'invente aucune statistique qui ne figure pas dans le résumé.
+Règles de fiabilité absolue :
+- N'invente aucune statistique qui ne figure pas dans le résumé.
+- N'attribue JAMAIS au cabinet une étude, un webinaire, un replay ou un article qui appartient à un média tiers : ne dis jamais « notre analyse complète » ou « notre replay » pour un lien externe. Cite toujours la source en tant que tiers (ex. « selon une récente étude Buffer » ou « comme le souligne Parlons RH »).
 """
         try:
             data = self._call_json(prompt, DraftResponseSchema, temperature=0.55)

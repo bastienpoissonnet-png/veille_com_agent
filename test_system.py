@@ -337,6 +337,7 @@ class TestAnalyzer(unittest.TestCase):
         fake_client.models.generate_content.side_effect = [
             RuntimeError("503 UNAVAILABLE. This model is currently experiencing high demand."),
             RuntimeError("503 UNAVAILABLE. Spikes in demand."),
+            RuntimeError("503 UNAVAILABLE. Still overloaded."),
             SimpleNamespace(
                 text=json.dumps(
                     {
@@ -353,8 +354,44 @@ class TestAnalyzer(unittest.TestCase):
 
         draft = analyzer.draft_content({"title": "T", "summary": "S"}, "linkedin")
         self.assertFalse(draft.used_fallback)
-        self.assertEqual(fake_client.models.generate_content.call_count, 3)
-        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(fake_client.models.generate_content.call_count, 4)
+        self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+
+    def test_fallback_model_used_after_503(self) -> None:
+        sleeps: list[float] = []
+        analyzer = VeilleAnalyzer(
+            api_key="",
+            model_name="gemini-3.5-flash-lite",
+            fallback_model="gemini-2.5-flash",
+            enable_search=False,
+            sleep_fn=sleeps.append,
+        )
+        called_models: list[str] = []
+
+        def side_effect(*args, **kwargs):
+            model = kwargs.get("model")
+            called_models.append(model)
+            if model == "gemini-3.5-flash-lite":
+                raise RuntimeError("503 UNAVAILABLE")
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "title": "Secours OK",
+                        "hook": "Hook.",
+                        "body": "Corps.",
+                        "cta": "CTA.",
+                        "tips": "Tip.",
+                    }
+                )
+            )
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = side_effect
+        analyzer.client = fake_client
+
+        draft = analyzer.draft_content({"title": "T", "summary": "S"}, "linkedin")
+        self.assertFalse(draft.used_fallback)
+        self.assertEqual(called_models, ["gemini-3.5-flash-lite"] * 4 + ["gemini-2.5-flash"])
 
     def test_draft_fallback_embed_is_clean(self) -> None:
         analyzer = VeilleAnalyzer(api_key="", enable_search=False, sleep_fn=lambda _: None)
@@ -371,7 +408,7 @@ class TestAnalyzer(unittest.TestCase):
             "linkedin",
         )
         self.assertTrue(draft.used_fallback)
-        self.assertEqual(fake_client.models.generate_content.call_count, 3)
+        self.assertEqual(fake_client.models.generate_content.call_count, 4)
         self.assertNotIn("news.google.com", draft.body)
         self.assertEqual(draft.hook, "")
         self.assertEqual(draft.cta, "")
@@ -575,6 +612,23 @@ class TestBotHelpers(unittest.TestCase):
                     BenchmarkResult(long_text, long_text, long_text, long_text, long_text, [long_text], long_text)
                 )
                 self.assertLessEqual(len(bench_emb.title), 256)
+
+    def test_build_digest_error_embed_clean(self) -> None:
+        import bot as bot_mod
+
+        err_emb = bot_mod.build_digest_error_embed(
+            DigestResult(
+                headline="Sélection brute",
+                items=[],
+                used_fallback=True,
+                fallback_reason="503 UNAVAILABLE " + ("x" * 400),
+            )
+        )
+        self.assertEqual(err_emb.title, "⚠️ Veille temporairement indisponible")
+        self.assertEqual(len(err_emb.fields), 0)
+        self.assertLessEqual(len(err_emb.description), 4096)
+        self.assertIn("aucun article n'a été enregistré", err_emb.description)
+        self.assertLessEqual(len(err_emb.footer.text), 2048)
 
 
 if __name__ == "__main__":
