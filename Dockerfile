@@ -14,9 +14,11 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY database.py sources.py analyzer.py bot.py ./
+COPY --chown=appuser:appuser database.py sources.py analyzer.py bot.py ./
 
-RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
+RUN chmod 644 /app/*.py \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app/data
 
 USER appuser
 
